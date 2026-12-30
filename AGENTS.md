@@ -34,6 +34,9 @@
   из `NavigationStarting`/`NewWindowRequested`; при переходе на сайт без скриптлетов
   регистрация снимается. Не переноси регистрацию только в `NavigationStarting`:
   первая загрузка тогда пропускает документ-старт.
+- Косметический CSS внедряется по `DOMContentLoaded` (`ICoreWebView2_2`), а не
+  только по `NavigationCompleted`: на YouTube полная загрузка может затянуться,
+  хотя DOM уже готов. `NavigationCompleted` остаётся идемпотентной страховкой.
 - Ресурсы скриптлетов лежат в `src/ublock-resources.json` (uBlock Origin, GPLv3).
 - Анти-adblock обходы (`trusted-edit-inbound-object`, `nano-stb`, `rmnt` и т.п.) не
   добавлять без отдельного решения и проверки.
@@ -60,4 +63,8 @@ $env:FERALIS_ADBLOCK_LOG = "$env:TEMP\opencode\adblock-log.txt"
 ```
 
 `# probe` в логе должен показывать `scriptletMarker=true`, `jsonPrune=true`,
-`style=true` на YouTube. Если сеть до YouTube недоступна, так и сообщи в отчёте.
+`style=true` на YouTube (строка появляется после `# document ready`). Если сеть до
+YouTube недоступна, так и сообщи в отчёте. Для отладки через CDP можно добавить
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` (аргументы
+WebView2 объединяет с нашими DoH-аргументами); при нестабильном VPN помогает
+`--proxy-server=socks5://127.0.0.1:<порт>`.

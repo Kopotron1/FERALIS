@@ -27,7 +27,7 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
+    DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
     WebResourceRequestedEventHandler, take_pwstr,
@@ -47,7 +47,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, HSTRING, PCWSTR, PWSTR, w},
+    core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w},
 };
 
 type AnyResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -586,6 +586,7 @@ fn is_key_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) ->
 struct EventTokens {
     navigation_starting: i64,
     navigation_completed: i64,
+    dom_content_loaded: i64,
     source_changed: i64,
     document_title_changed: i64,
     new_window_requested: i64,
@@ -691,6 +692,7 @@ impl WebViewHost {
         let adblock_starting = adblock.clone();
         let registration_starting = scriptlet_registration.clone();
         let adblock_source = adblock.clone();
+        let adblock_ready = adblock.clone();
         let adblock_navigation = adblock.clone();
         unsafe {
             // Scriptlets (`##+js(...)`, e.g. YouTube's player-response pruning)
@@ -729,6 +731,29 @@ impl WebViewHost {
                 &mut tokens.source_changed,
             )?;
 
+            // Cosmetic CSS is applied at DOMContentLoaded rather than waiting for
+            // NavigationCompleted: media pages such as YouTube can keep a
+            // long-lived subresource open, so their load event may fire very late
+            // (or not at all), while the DOM is already usable much earlier.
+            // DOMContentLoaded lives on ICoreWebView2_2, not the base interface.
+            let webview2: ICoreWebView2_2 = webview.cast()?;
+            webview2.add_DOMContentLoaded(
+                &DOMContentLoadedEventHandler::create(Box::new(move |sender, _args| {
+                    if let Some(sender) = sender
+                        && let Some(uri) = current_source(&sender)
+                    {
+                        adblock_ready.set_current_url(&uri);
+                        inject_cosmetic(&sender, &adblock_ready, &uri);
+                        if adblock_ready.is_debug() {
+                            adblock_ready.log_line(&format!("# document ready url={uri}"));
+                            run_diagnostic_probe(&sender, &adblock_ready);
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tokens.dom_content_loaded,
+            )?;
+
             webview.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                     if let Some(sender) = sender {
@@ -744,11 +769,12 @@ impl WebViewHost {
                         }
                         if loaded && let Some(uri) = current_source(&sender) {
                             adblock_navigation.set_current_url(&uri);
+                            // Idempotent fallback in case the DOMContentLoaded
+                            // handler did not run for this document.
                             inject_cosmetic(&sender, &adblock_navigation, &uri);
                             if adblock_navigation.is_debug() {
                                 adblock_navigation
                                     .log_line(&format!("# navigation completed url={uri}"));
-                                run_diagnostic_probe(&sender, &adblock_navigation);
                             }
                         } else if adblock_navigation.is_debug() {
                             adblock_navigation.log_line(&format!(
@@ -992,6 +1018,9 @@ impl Drop for WebViewHost {
             let _ = self
                 .webview
                 .remove_NavigationCompleted(self.tokens.navigation_completed);
+            if let Ok(webview2) = self.webview.cast::<ICoreWebView2_2>() {
+                let _ = webview2.remove_DOMContentLoaded(self.tokens.dom_content_loaded);
+            }
             let _ = self
                 .webview
                 .remove_DocumentTitleChanged(self.tokens.document_title_changed);

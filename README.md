@@ -14,7 +14,8 @@
   хостов (в том числе `youtube.com`).
 - Блокировщик рекламы на `adblock-rust 0.14`:
   - **сеть** — EasyList, EasyPrivacy, uBlock filters + встроенные правила;
-  - **косметика** — скрытие рекламных блоков через локальный `<style>`;
+  - **косметика** — скрытие рекламных блоков через локальный `<style>` (уже на
+    `DOMContentLoaded`, не дожидаясь полной загрузки медиастраницы);
   - **скриптлеты** — `##+js(...)`-правила для очистки рекламных полей
     (`adPlacements`, `adSlots`, `playerAds` и т.п.) из ответов плеера YouTube:
     `json-prune`, `json-prune-fetch-response`, `json-prune-xhr-response`,
@@ -61,7 +62,8 @@ cargo build --release
 - `src/adblocker.rs` — загрузка/кеширование списков, проверка сетевых запросов,
   косметический CSS и сборка скриптлетов для конкретного URL.
 - `src/main.rs` — перехват запросов WebView2 (`WebResourceRequested`), инъекция CSS
-  после загрузки страницы (`ExecuteScript`) и регистрация скриптлетов на старте
+  по `DOMContentLoaded` (плюс идемпотентная страховка по `NavigationCompleted`,
+  который на YouTube может прийти очень поздно) и регистрация скриптлетов на старте
   документа (`AddScriptToExecuteOnDocumentCreated`).
 - Скриптлеты регистрируются до `Navigate` (первая загрузка и переходы из адресной
   строки) и повторно в `NavigationStarting` (клики по ссылкам, reload, история), а
@@ -119,7 +121,7 @@ $env:FERALIS_ADBLOCK_LOG = "$env:TEMP\opencode\adblock-log.txt"
 ```
 
 В логе должны появиться строки `# adblock loaded ...`, `# scriptlets bytes=...`,
-`# docscript done ... ok=true`, `# navigation completed ...` и `# probe ...` с
+`# docscript done ... ok=true`, `# document ready ...` и `# probe ...` с
 `scriptletMarker=true`, `jsonPrune=true`, `style=true` на YouTube-странице.
 
 ## Структура
