@@ -4,9 +4,11 @@
 //!
 //! Scope: one native Win32 frame with a small toolbar (back / forward / reload /
 //! address bar / go), one WebView2 controller on the UI STA, and a handful of
-//! browser shortcuts. Tabs, real popups/OAuth, extensions, adblock and storage
-//! are intentionally NOT part of this first prototype.
+//! browser shortcuts. Tabs, real popups/OAuth and extensions are intentionally
+//! NOT part of this prototype. Ad blocking (network rules, cosmetic CSS and
+//! document-start scriptlets) lives in `adblocker.rs`.
 
+mod adblocker;
 mod url;
 
 use std::{
@@ -14,14 +16,21 @@ use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler, take_pwstr,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::{
     Win32::{
@@ -43,9 +52,49 @@ use windows::{
 
 type AnyResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const APP_TITLE: &str = "Rust Browser — Spike";
+const APP_TITLE: &str = "FERALIS";
 const WINDOW_CLASS: PCWSTR = w!("RustBrowserSpikeWindow");
 const START_URL: &str = "https://example.com/";
+
+// The local ISP/tunnel DNS on the development machine drops some hostnames
+// (notably youtube.com). Chromium's built-in DoH client resolves them directly
+// over HTTPS instead. "secure" mode deliberately has no plaintext-DNS fallback,
+// so a broken DoH endpoint produces a clear load error instead of silently
+// bouncing queries to the filtered resolver.
+//
+// FERALIS_DNS=system disables this (useful for VPNs and local hosts files).
+// FERALIS_DOH_TEMPLATE overrides the resolver URI template.
+const DEFAULT_DOH_TEMPLATE: &str = "https://cloudflare-dns.com/dns-query{?dns}";
+const SYSTEM_DNS_ARG: &str = "";
+
+/// True while web content (for example a YouTube video) holds the HTML
+/// fullscreen element. The toolbar is hidden and WebView2 covers the whole
+/// client area until the page leaves fullscreen.
+static CONTENT_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+fn browser_arguments() -> String {
+    let mode = env::var("FERALIS_DNS").ok();
+    let template = env::var("FERALIS_DOH_TEMPLATE").ok();
+    browser_arguments_for(mode.as_deref(), template.as_deref())
+}
+
+fn browser_arguments_for(dns_mode: Option<&str>, doh_template: Option<&str>) -> String {
+    let mode = dns_mode.unwrap_or("secure").trim().to_ascii_lowercase();
+    if matches!(mode.as_str(), "system" | "off" | "0" | "false") {
+        return SYSTEM_DNS_ARG.to_string();
+    }
+
+    let template = doh_template
+        .map(str::trim)
+        .filter(|value| {
+            value.starts_with("https://") && !value.chars().any(|c| c.is_whitespace() || c == '"')
+        })
+        .unwrap_or(DEFAULT_DOH_TEMPLATE);
+
+    format!(
+        "--enable-features=DnsOverHttps --dns-over-https-mode=secure --dns-over-https-templates={template}"
+    )
+}
 
 // Control IDs.
 const ID_BACK: i32 = 1001;
@@ -91,7 +140,7 @@ fn main() {
             MessageBoxW(
                 None,
                 PCWSTR(message.as_ptr()),
-                w!("Rust Browser — Spike"),
+                w!("FERALIS"),
                 MB_OK | MB_ICONERROR,
             );
         }
@@ -128,7 +177,7 @@ fn run() -> AnyResult<()> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             WINDOW_CLASS,
-            w!("Rust Browser — Spike"),
+            w!("FERALIS"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -191,11 +240,21 @@ fn run() -> AnyResult<()> {
     Ok(())
 }
 
-fn user_data_dir() -> PathBuf {
+fn app_data_dir() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir);
-    let dir = base.join("rust-browser").join("WebView2");
+    base.join("rust-browser")
+}
+
+fn user_data_dir() -> PathBuf {
+    let dir = app_data_dir().join("WebView2");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn adblock_cache_dir() -> PathBuf {
+    let dir = app_data_dir().join("adblock");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -288,6 +347,28 @@ fn layout(hwnd: HWND) {
             let dpi = if dpi == 0 { 96 } else { dpi as i32 };
             ((value as f64 * dpi as f64 / 96.0).round()) as i32
         };
+
+        let content_fullscreen = CONTENT_FULLSCREEN.load(Ordering::Relaxed);
+        let toolbar_visibility = if content_fullscreen { SW_HIDE } else { SW_SHOW };
+        for control in [
+            state.ui.back,
+            state.ui.forward,
+            state.ui.reload,
+            state.ui.omnibox,
+            state.ui.go,
+        ] {
+            let _ = ShowWindow(control, toolbar_visibility);
+        }
+
+        if content_fullscreen {
+            let _ = state.webview.set_bounds(&RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            });
+            return;
+        }
 
         let margin = scale(7);
         let gap = scale(4);
@@ -503,17 +584,38 @@ fn is_key_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) ->
 
 #[derive(Default)]
 struct EventTokens {
+    navigation_starting: i64,
     navigation_completed: i64,
     source_changed: i64,
     document_title_changed: i64,
     new_window_requested: i64,
+    fullscreen_changed: i64,
     accelerator_key_pressed: i64,
+    web_resource_requested: i64,
+}
+
+/// Tracks the `AddScriptToExecuteOnDocumentCreated` registration that carries
+/// the adblock scriptlets for the next top-level document. `generation` makes
+/// sure a late completion from an outdated navigation is removed again.
+#[derive(Default)]
+struct ScriptletRegistration {
+    generation: u64,
+    script_id: Option<String>,
+    /// URL and "had scriptlets" flag for the current (or still pending)
+    /// registration. Used to skip duplicate registrations for the same
+    /// navigation (the navigation is prepared both before `Navigate` and again
+    /// in `NavigationStarting`).
+    pending: Option<(String, bool)>,
 }
 
 struct WebViewHost {
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
     tokens: EventTokens,
+    // Handlers hold their own clones; this keeps the engine owned for the
+    // lifetime of the host so the lock inside stays valid.
+    adblock: adblocker::Adblock,
+    scriptlet_registration: Arc<Mutex<ScriptletRegistration>>,
 }
 
 impl WebViewHost {
@@ -524,6 +626,14 @@ impl WebViewHost {
             .chain(std::iter::once(0))
             .collect();
 
+        let options: ICoreWebView2EnvironmentOptions = {
+            let options = CoreWebView2EnvironmentOptions::default();
+            unsafe {
+                options.set_additional_browser_arguments(browser_arguments());
+            }
+            options.into()
+        };
+
         let environment = {
             let (tx, rx) = mpsc::channel();
             CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
@@ -531,7 +641,7 @@ impl WebViewHost {
                     CreateCoreWebView2EnvironmentWithOptions(
                         None,
                         PCWSTR(user_data_wide.as_ptr()),
-                        None,
+                        &options,
                         &handler,
                     )
                     .map_err(webview2_com::Error::WindowsError)
@@ -548,9 +658,10 @@ impl WebViewHost {
 
         let controller: ICoreWebView2Controller = {
             let (tx, rx) = mpsc::channel();
+            let environment_for_controller = environment.clone();
             CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
                 Box::new(move |handler| unsafe {
-                    environment
+                    environment_for_controller
                         .CreateCoreWebView2Controller(hwnd, &handler)
                         .map_err(webview2_com::Error::WindowsError)
                 }),
@@ -570,13 +681,48 @@ impl WebViewHost {
         }
 
         let mut tokens = EventTokens::default();
+        // Loaded once per window. Lists are cached on disk, so after the first
+        // run this mostly just parses local files.
+        let adblock = adblocker::Adblock::load(&adblock_cache_dir());
+        let scriptlet_registration = Arc::new(Mutex::new(ScriptletRegistration::default()));
 
-        // 1. Source changes and completed navigations keep address bar + buttons in sync.
+        // 1. Source changes and completed navigations keep address bar + buttons
+        //    in sync, and drive ad blocking state (first-party URL, cosmetic CSS).
+        let adblock_starting = adblock.clone();
+        let registration_starting = scriptlet_registration.clone();
+        let adblock_source = adblock.clone();
+        let adblock_navigation = adblock.clone();
         unsafe {
+            // Scriptlets (`##+js(...)`, e.g. YouTube's player-response pruning)
+            // must run before any page script, so they are registered per
+            // top-level navigation before the document is created.
+            webview.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                    let (Some(sender), Some(args)) = (sender, args) else {
+                        return Ok(());
+                    };
+                    let mut raw_uri = PWSTR::null();
+                    if args.Uri(&mut raw_uri).is_err() {
+                        return Ok(());
+                    }
+                    let uri = take_pwstr(raw_uri);
+                    if uri.is_empty() {
+                        return Ok(());
+                    }
+                    adblock_starting.set_current_url(&uri);
+                    prepare_navigation(&sender, &registration_starting, &adblock_starting, &uri);
+                    Ok(())
+                })),
+                &mut tokens.navigation_starting,
+            )?;
+
             webview.add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |sender, _args| {
                     if let Some(sender) = sender {
                         sync_chrome(&sender, ui);
+                        if let Some(uri) = current_source(&sender) {
+                            adblock_source.set_current_url(&uri);
+                        }
                     }
                     Ok(())
                 })),
@@ -587,12 +733,28 @@ impl WebViewHost {
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                     if let Some(sender) = sender {
                         sync_chrome(&sender, ui);
+                        let mut loaded = true;
                         if let Some(args) = args {
                             let mut success = BOOL::default();
                             if args.IsSuccess(&mut success).is_ok() && !success.as_bool() {
+                                loaded = false;
                                 let text = format!("Не удалось загрузить страницу — {APP_TITLE}");
-                                let _ = set_window_text(ui.main, &text);
+                                set_window_text(ui.main, &text);
                             }
+                        }
+                        if loaded && let Some(uri) = current_source(&sender) {
+                            adblock_navigation.set_current_url(&uri);
+                            inject_cosmetic(&sender, &adblock_navigation, &uri);
+                            if adblock_navigation.is_debug() {
+                                adblock_navigation
+                                    .log_line(&format!("# navigation completed url={uri}"));
+                                run_diagnostic_probe(&sender, &adblock_navigation);
+                            }
+                        } else if adblock_navigation.is_debug() {
+                            adblock_navigation.log_line(&format!(
+                                "# navigation not completed url={}",
+                                current_source(&sender).unwrap_or_default()
+                            ));
                         }
                     }
                     Ok(())
@@ -614,7 +776,7 @@ impl WebViewHost {
                                 let short: String = title.chars().take(100).collect();
                                 format!("{short} — {APP_TITLE}")
                             };
-                            let _ = set_window_text(ui.main, &text);
+                            set_window_text(ui.main, &text);
                         }
                     }
                     Ok(())
@@ -626,6 +788,8 @@ impl WebViewHost {
         // 3. Prototype policy: target=_blank and window.open() open in this single view.
         //    This is NOT the OAuth popup implementation (that needs a separate owned
         //    top-level window + SetNewWindow + deferral; see docs/SPIKE_PLAN.md).
+        let adblock_new_window = adblock.clone();
+        let registration_new_window = scriptlet_registration.clone();
         unsafe {
             webview.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
@@ -638,6 +802,12 @@ impl WebViewHost {
                         };
                         let _ = args.SetHandled(true);
                         if !uri.is_empty() && uri != "about:blank" {
+                            prepare_navigation(
+                                &sender,
+                                &registration_new_window,
+                                &adblock_new_window,
+                                &uri,
+                            );
                             let _ = navigate_to(&sender, &uri);
                         }
                     }
@@ -647,7 +817,28 @@ impl WebViewHost {
             )?;
         }
 
-        // 4. Shortcuts that must work while keyboard focus is inside the web content.
+        // 4. Let pages such as YouTube use the full window for their fullscreen
+        //    element. WebView2 does not resize or hide host chrome by itself.
+        unsafe {
+            webview.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                    move |sender, _| {
+                        let Some(sender) = sender else {
+                            return Ok(());
+                        };
+                        let mut fullscreen = BOOL::default();
+                        if sender.ContainsFullScreenElement(&mut fullscreen).is_ok() {
+                            CONTENT_FULLSCREEN.store(fullscreen.as_bool(), Ordering::Relaxed);
+                            layout(ui.main);
+                        }
+                        Ok(())
+                    },
+                )),
+                &mut tokens.fullscreen_changed,
+            )?;
+        }
+
+        // 5. Shortcuts that must work while keyboard focus is inside the web content.
         //    (Enter in the address bar is handled by the edit subclass in this file.)
         let accelerator_webview = webview.clone();
         unsafe {
@@ -696,14 +887,70 @@ impl WebViewHost {
             )?;
         }
 
+        // 6. Ad blocking: every request from this WebView2 passes through the
+        //    handler below before it reaches the network. Blocked ones get an
+        //    empty 403 response, so nothing is downloaded or rendered for them.
+        let adblock_requests = adblock.clone();
+        let response_environment = environment.clone();
+        unsafe {
+            webview
+                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            webview.add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let Ok(request) = args.Request() else {
+                        return Ok(());
+                    };
+                    let mut raw_uri = PWSTR::null();
+                    if request.Uri(&mut raw_uri).is_err() {
+                        return Ok(());
+                    }
+                    let uri = take_pwstr(raw_uri);
+                    let mut raw_method = PWSTR::null();
+                    let method = if request.Method(&mut raw_method).is_ok() {
+                        take_pwstr(raw_method)
+                    } else {
+                        String::from("GET")
+                    };
+                    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
+                    let _ = args.ResourceContext(&mut context);
+                    let kind = resource_kind(context);
+                    if adblock_requests.should_block(&uri, kind, &method)
+                        && let Ok(response) = response_environment.CreateWebResourceResponse(
+                            None,
+                            403,
+                            w!("Blocked by FERALIS"),
+                            w!("Content-Type: text/plain\r\n"),
+                        )
+                    {
+                        let _ = args.SetResponse(&response);
+                    }
+                    Ok(())
+                })),
+                &mut tokens.web_resource_requested,
+            )?;
+        }
+
         Ok(Self {
             controller,
             webview,
             tokens,
+            adblock,
+            scriptlet_registration,
         })
     }
 
     fn navigate(&self, target: &str) -> windows::core::Result<()> {
+        // Register scriptlets before issuing the navigation. The first load
+        // and address-bar navigations otherwise race document creation.
+        prepare_navigation(
+            &self.webview,
+            &self.scriptlet_registration,
+            &self.adblock,
+            target,
+        );
         navigate_to(&self.webview, target)
     }
 
@@ -738,6 +985,9 @@ impl Drop for WebViewHost {
         unsafe {
             let _ = self
                 .webview
+                .remove_NavigationStarting(self.tokens.navigation_starting);
+            let _ = self
+                .webview
                 .remove_SourceChanged(self.tokens.source_changed);
             let _ = self
                 .webview
@@ -749,8 +999,17 @@ impl Drop for WebViewHost {
                 .webview
                 .remove_NewWindowRequested(self.tokens.new_window_requested);
             let _ = self
+                .webview
+                .remove_ContainsFullScreenElementChanged(self.tokens.fullscreen_changed);
+            let _ = self
                 .controller
                 .remove_AcceleratorKeyPressed(self.tokens.accelerator_key_pressed);
+            let _ = self
+                .webview
+                .remove_WebResourceRequested(self.tokens.web_resource_requested);
+            let _ = self
+                .webview
+                .RemoveWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
             let _ = self.controller.Close();
         }
     }
@@ -759,6 +1018,185 @@ impl Drop for WebViewHost {
 fn navigate_to(webview: &ICoreWebView2, target: &str) -> windows::core::Result<()> {
     let target = HSTRING::from(target);
     unsafe { webview.Navigate(PCWSTR(target.as_ptr())) }
+}
+
+fn current_source(webview: &ICoreWebView2) -> Option<String> {
+    unsafe {
+        let mut raw_uri = PWSTR::null();
+        webview.Source(&mut raw_uri).ok()?;
+        let uri = take_pwstr(raw_uri);
+        if uri.is_empty() { None } else { Some(uri) }
+    }
+}
+
+/// Map a WebView2 resource context to the request type names adblock-rust
+/// understands (`document`, `script`, `xhr`, `media`, ...).
+fn resource_kind(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
+    match context {
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "document",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST => "xhr",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xhr",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT => "csp_report",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SIGNED_EXCHANGE => "document",
+        _ => "other",
+    }
+}
+
+/// Pick and register the scriptlets for `uri`. Called right before a
+/// navigation is issued and again from `NavigationStarting` (which also covers
+/// link clicks, reloads and back/forward). The second call is a no-op when the
+/// same URL is already registered.
+fn prepare_navigation(
+    webview: &ICoreWebView2,
+    registration: &Arc<Mutex<ScriptletRegistration>>,
+    adblock: &adblocker::Adblock,
+    uri: &str,
+) {
+    let script = adblock.scriptlet_script(uri);
+    update_document_scriptlets(webview, registration, adblock, uri, script);
+}
+
+/// Replace the document-start scriptlet registration with the one for the URL
+/// that is about to load. `None` removes the previous registration so scriptlets
+/// selected for YouTube never leak into another site.
+fn update_document_scriptlets(
+    webview: &ICoreWebView2,
+    registration: &Arc<Mutex<ScriptletRegistration>>,
+    adblock: &adblocker::Adblock,
+    page_url: &str,
+    script: Option<String>,
+) {
+    let (generation, previous_id) = {
+        let mut state = registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let has_script = script.is_some();
+        if let Some((pending_url, pending_has_script)) = state.pending.as_ref()
+            && pending_url == page_url
+            && *pending_has_script == has_script
+        {
+            return;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = Some((page_url.to_string(), has_script));
+        (state.generation, state.script_id.take())
+    };
+    if adblock.is_debug() {
+        adblock.log_line(&format!(
+            "# scriptlets bytes={} url={page_url}",
+            script.as_ref().map_or(0, String::len)
+        ));
+        adblock.log_line(&format!(
+            "# docscript t={} gen={generation} previous={} len={}",
+            utc_millis(),
+            previous_id.is_some(),
+            script.as_ref().map_or(0, String::len)
+        ));
+    }
+
+    unsafe {
+        if let Some(previous_id) = previous_id {
+            let previous_id = HSTRING::from(previous_id);
+            let _ = webview.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(previous_id.as_ptr()));
+        }
+
+        let Some(script) = script else {
+            return;
+        };
+        let script = HSTRING::from(script);
+        let registration_done = registration.clone();
+        let webview_done = webview.clone();
+        let adblock_done = adblock.clone();
+        let _ = webview.AddScriptToExecuteOnDocumentCreated(
+            PCWSTR(script.as_ptr()),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                move |result: windows::core::Result<()>, id: String| {
+                    let mut state = registration_done
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if adblock_done.is_debug() {
+                        adblock_done.log_line(&format!(
+                            "# docscript done t={} gen={generation} current_gen={} ok={} id_len={}",
+                            utc_millis(),
+                            state.generation,
+                            result.is_ok(),
+                            id.len()
+                        ));
+                    }
+                    if result.is_ok() && state.generation == generation && !id.is_empty() {
+                        state.script_id = Some(id);
+                    } else {
+                        if state.generation == generation {
+                            // Registration failed: allow a retry for this URL.
+                            state.pending = None;
+                        }
+                        if !id.is_empty() {
+                            // A newer navigation (or redirect) superseded this
+                            // registration while the call was in flight.
+                            let id = HSTRING::from(id);
+                            let _ = webview_done
+                                .RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id.as_ptr()));
+                        }
+                    }
+                    Ok(())
+                },
+            )),
+        );
+    }
+}
+
+fn utc_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
+/// In debug mode (`FERALIS_ADBLOCK_DEBUG`), check from inside the loaded page
+/// that the document-start scriptlets really ran and that the CSS was applied.
+fn run_diagnostic_probe(webview: &ICoreWebView2, adblock: &adblocker::Adblock) {
+    let script = HSTRING::from(adblocker::DIAGNOSTIC_PROBE);
+    let adblock = adblock.clone();
+    unsafe {
+        let _ = webview.ExecuteScript(
+            PCWSTR(script.as_ptr()),
+            &ExecuteScriptCompletedHandler::create(Box::new(move |result, json: String| {
+                match result {
+                    Ok(()) => adblock.log_line(&format!("# probe {json}")),
+                    Err(error) => adblock.log_line(&format!("# probe failed: {error}")),
+                }
+                Ok(())
+            })),
+        );
+    }
+}
+
+/// Hide ad elements on the page by injecting one local `<style>` element with
+/// the cosmetic selectors for this hostname. Scriptlets are injected separately
+/// at document start through `update_document_scriptlets`.
+fn inject_cosmetic(webview: &ICoreWebView2, adblock: &adblocker::Adblock, page_url: &str) {
+    let Some(script) = adblock.cosmetic_script(page_url) else {
+        return;
+    };
+    let script = HSTRING::from(script);
+    unsafe {
+        let _ = webview.ExecuteScript(
+            PCWSTR(script.as_ptr()),
+            &ExecuteScriptCompletedHandler::create(Box::new(
+                |result: windows::core::Result<()>, _json: String| {
+                    let _ = result;
+                    Ok(())
+                },
+            )),
+        );
+    }
 }
 
 fn sync_chrome(webview: &ICoreWebView2, ui: Ui) {
@@ -778,6 +1216,41 @@ fn sync_chrome(webview: &ICoreWebView2, ui: Ui) {
         let mut can_forward = BOOL::default();
         if webview.CanGoForward(&mut can_forward).is_ok() {
             let _ = EnableWindow(ui.forward, can_forward.as_bool());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secure_doh_is_enabled_by_default() {
+        let args = browser_arguments_for(None, None);
+        assert!(args.contains("--enable-features=DnsOverHttps"));
+        assert!(args.contains("--dns-over-https-mode=secure"));
+        assert!(args.contains(DEFAULT_DOH_TEMPLATE));
+    }
+
+    #[test]
+    fn system_dns_mode_disables_doh() {
+        for mode in ["system", "off", "0", "false", " SYSTEM "] {
+            assert!(browser_arguments_for(Some(mode), None).is_empty());
+        }
+    }
+
+    #[test]
+    fn doh_template_override_requires_https_without_spaces() {
+        let custom = "https://dns.google/dns-query{?dns}";
+        assert!(browser_arguments_for(None, Some(custom)).ends_with(custom));
+
+        let fallback = browser_arguments_for(None, None);
+        for invalid in [
+            "http://dns.google/dns-query",
+            "https://dns.google/dns query",
+            "https://dns.google/\"x",
+        ] {
+            assert_eq!(browser_arguments_for(None, Some(invalid)), fallback);
         }
     }
 }
