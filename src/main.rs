@@ -694,6 +694,7 @@ impl WebViewHost {
         let adblock_source = adblock.clone();
         let adblock_ready = adblock.clone();
         let adblock_navigation = adblock.clone();
+        let registration_navigation = scriptlet_registration.clone();
         unsafe {
             // Scriptlets (`##+js(...)`, e.g. YouTube's player-response pruning)
             // must run before any page script, so they are registered per
@@ -758,16 +759,35 @@ impl WebViewHost {
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                     if let Some(sender) = sender {
                         sync_chrome(&sender, ui);
+                        let current = current_source(&sender);
+                        let attempted = registration_navigation
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .pending
+                            .as_ref()
+                            .map(|(url, _)| url.clone());
                         let mut loaded = true;
                         if let Some(args) = args {
                             let mut success = BOOL::default();
                             if args.IsSuccess(&mut success).is_ok() && !success.as_bool() {
                                 loaded = false;
-                                let text = format!("Не удалось загрузить страницу — {APP_TITLE}");
-                                set_window_text(ui.main, &text);
+                                // If the failed navigation never committed, WebView2
+                                // keeps showing the previous document. In that case
+                                // leave its title alone instead of claiming that the
+                                // still visible page failed to load. Only an error
+                                // page (Source equals the attempted URL) gets the
+                                // custom failure title.
+                                if webview_error_page_is_current(
+                                    current.as_deref(),
+                                    attempted.as_deref(),
+                                ) {
+                                    let text =
+                                        format!("Не удалось загрузить страницу — {APP_TITLE}");
+                                    set_window_text(ui.main, &text);
+                                }
                             }
                         }
-                        if loaded && let Some(uri) = current_source(&sender) {
+                        if loaded && let Some(uri) = current {
                             adblock_navigation.set_current_url(&uri);
                             // Idempotent fallback in case the DOMContentLoaded
                             // handler did not run for this document.
@@ -779,7 +799,7 @@ impl WebViewHost {
                         } else if adblock_navigation.is_debug() {
                             adblock_navigation.log_line(&format!(
                                 "# navigation not completed url={}",
-                                current_source(&sender).unwrap_or_default()
+                                current.unwrap_or_default()
                             ));
                         }
                     }
@@ -1044,6 +1064,13 @@ impl Drop for WebViewHost {
     }
 }
 
+/// True when a failed navigation replaced the visible document with WebView2's
+/// built-in error page. If the failed navigation never committed, `Source` still
+/// points at the previous page and that page's title must not be overwritten.
+fn webview_error_page_is_current(current: Option<&str>, attempted: Option<&str>) -> bool {
+    matches!((current, attempted), (Some(current), Some(attempted)) if current == attempted)
+}
+
 fn navigate_to(webview: &ICoreWebView2, target: &str) -> windows::core::Result<()> {
     let target = HSTRING::from(target);
     unsafe { webview.Navigate(PCWSTR(target.as_ptr())) }
@@ -1266,6 +1293,20 @@ mod tests {
         for mode in ["system", "off", "0", "false", " SYSTEM "] {
             assert!(browser_arguments_for(Some(mode), None).is_empty());
         }
+    }
+
+    #[test]
+    fn failed_navigation_title_only_applies_to_error_page() {
+        let failed = "https://www.xvideos.com/tags/fap";
+        assert!(webview_error_page_is_current(Some(failed), Some(failed)));
+        assert!(
+            !webview_error_page_is_current(
+                Some("https://duckduckgo.com/?q=fap+xxx&ia=web"),
+                Some(failed)
+            ),
+            "a failed navigation that keeps the old page must keep the old title"
+        );
+        assert!(!webview_error_page_is_current(None, Some(failed)));
     }
 
     #[test]
